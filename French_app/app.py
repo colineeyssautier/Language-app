@@ -31,6 +31,7 @@ import sqlite3
 import sys
 import tempfile
 import threading
+import uuid
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -241,7 +242,43 @@ EXTRA_COLUMNS = (
     ("lang", "TEXT NOT NULL DEFAULT 'fr'"),      # langue du mot écrit ("auto" en attendant Groq)
     ("image", "TEXT"),
     ("known", "INTEGER NOT NULL DEFAULT 0"),     # flashcards : 1 = glissée à droite (je sais)
+    # Identifiant unique de la carte, pour les noms de fichiers et le GUID Anki. Le numéro (id) ne
+    # suffit pas : si la base repart de zéro (hébergement sans base permanente), les numéros
+    # reviennent, et Anki prend les nouvelles cartes pour d'anciennes (« Ignorée ») ou mélange les audios.
+    ("uid", "TEXT"),
 )
+
+
+def new_uid():
+    return uuid.uuid4().hex[:16]
+
+
+def card_key(r):
+    """Ce qui distingue la carte dans les noms de fichiers et le GUID (le numéro pour les anciennes cartes)."""
+    return r["uid"] or str(r["id"])
+
+
+def give_uids(conn):
+    """Donne un uid aux cartes pas encore envoyées dans Anki, et renomme leurs fichiers en conséquence.
+
+    Les cartes déjà exportées gardent leur numéro, pour qu'Anki continue de les reconnaître."""
+    rows = conn.execute("SELECT * FROM cards WHERE uid IS NULL AND exported = 0").fetchall()
+    for r in rows:
+        uid = new_uid()
+        names = {}
+        for col in ("audio_word", "audio_sentence", "image"):
+            old = r[col]
+            if old and f"_{r['id']}_" in old:
+                names[col] = old.replace(f"_{r['id']}_", f"_{uid}_", 1)
+                conn.execute("UPDATE audio SET name = ? WHERE name = ?", (names[col], old))
+        sets = ", ".join(f"{c} = ?" for c in names)
+        conn.execute(f"UPDATE cards SET uid = ?{', ' + sets if sets else ''} WHERE id = ?",
+                     (uid, *names.values(), r["id"]))
+
+
+def missing_fields(r):
+    """Les champs vides d'une carte terminée (recto : mot et phrase, verso : leurs traductions)."""
+    return [c for c in ("word", "sentence_fr", "word_en", "sentence_en") if not (r[c] or "").strip()]
 
 
 def init_db():
@@ -264,6 +301,7 @@ def init_db():
             for col, definition in EXTRA_COLUMNS:
                 conn.execute(f"ALTER TABLE cards ADD COLUMN IF NOT EXISTS {col} {definition}")
             conn.execute("CREATE TABLE IF NOT EXISTS audio (name TEXT PRIMARY KEY, data BYTEA NOT NULL)")
+            give_uids(conn)
         else:
             conn.execute(
                 """CREATE TABLE IF NOT EXISTS cards (
@@ -291,6 +329,7 @@ def init_db():
                         with open(os.path.join(AUDIO_DIR, name), "rb") as f:
                             conn.execute("INSERT OR IGNORE INTO audio (name, data) VALUES (?, ?)",
                                          (name, f.read()))
+            give_uids(conn)
 
 
 # La table « audio » range tous les fichiers des cartes : mp3 et images.
@@ -336,11 +375,12 @@ def copy_local_to_online():
                 continue
             conn.execute(
                 """INSERT INTO cards (id, word, context, sentence_fr, word_en, sentence_en, status, error,
-                                      audio_word, audio_sentence, deck, lang, image, known)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                                      audio_word, audio_sentence, deck, lang, image, known, uid, exported)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (r["id"], r["word"], r["context"], r["sentence_fr"], r["word_en"], r["sentence_en"],
                  r["status"], r["error"], r.get("audio_word"), r.get("audio_sentence"),
-                 r.get("deck") or DEFAULT_DECK, r.get("lang") or "fr", r.get("image"), r.get("known") or 0))
+                 r.get("deck") or DEFAULT_DECK, r.get("lang") or "fr", r.get("image"), r.get("known") or 0,
+                 r.get("uid"), r.get("exported") or 0))
             for name in (r.get("audio_word"), r.get("audio_sentence"), r.get("image")):
                 if name and name in files:
                     conn.execute("INSERT INTO audio (name, data) VALUES (?, ?) ON CONFLICT (name) DO NOTHING",
@@ -457,7 +497,8 @@ def generate(word, context, deck, lang):
         raise RuntimeError(f"Groq a répondu {e.code} : {http_detail(e)[:300]}")
     result = json.loads(data["choices"][0]["message"]["content"])
     for key in ("translation", "sentence", "sentence_translation"):
-        if not str(result.get(key, "")).strip():
+        value = result.get(key)
+        if not isinstance(value, str) or not value.strip():
             raise RuntimeError(f"Réponse Groq incomplète, champ manquant : {key}")
     if lang == "auto":
         lang = LANG_ALIASES.get(str(result.get("lang", "")).strip().lower(), a)
@@ -475,8 +516,9 @@ def add_word(word, context="", deck=DEFAULT_DECK, lang=None, tally_response_id=N
     with db() as conn:
         try:
             card_id = conn.execute(
-                "INSERT INTO cards (word, context, tally_response_id, deck, lang) VALUES (?, ?, ?, ?, ?) RETURNING id",
-                (word, context, tally_response_id, deck, lang),
+                "INSERT INTO cards (word, context, tally_response_id, deck, lang, uid)"
+                " VALUES (?, ?, ?, ?, ?, ?) RETURNING id",
+                (word, context, tally_response_id, deck, lang, new_uid()),
             ).fetchone()["id"]
         except Exception as e:
             if is_duplicate(e):
@@ -505,11 +547,18 @@ def process_card(card_id):
                 )
                 row = conn.execute("SELECT * FROM cards WHERE id = ?", (card_id,)).fetchone()
         if ELEVENLABS_API_KEY and not (row["audio_word"] and row["audio_sentence"]):
-            audio_word = save_audio(row["word"], row["lang"], f"{prefix}_{card_id}_mot.mp3")
-            audio_sentence = save_audio(row["sentence_fr"], row["lang"], f"{prefix}_{card_id}_phrase.mp3")
+            key = card_key(row)
+            audio_word = save_audio(row["word"], row["lang"], f"{prefix}_{key}_mot.mp3")
+            audio_sentence = save_audio(row["sentence_fr"], row["lang"], f"{prefix}_{key}_phrase.mp3")
             with db() as conn:
                 conn.execute("UPDATE cards SET audio_word=?, audio_sentence=? WHERE id=?",
                              (audio_word, audio_sentence, card_id))
+        missing = missing_fields(row)
+        if missing:  # on ne crée pas de carte à moitié vide : elle repassera par « Réessayer les erreurs »
+            with db() as conn:
+                conn.execute("UPDATE cards SET sentence_fr=NULL, audio_word=NULL, audio_sentence=NULL WHERE id=?",
+                             (card_id,))
+            raise RuntimeError("Carte incomplète, champ vide : " + ", ".join(missing))
         with db() as conn:
             conn.execute("UPDATE cards SET status='done', error=NULL WHERE id=?", (card_id,))
     except Exception as e:  # on garde le mot et on note l'erreur pour réessayer plus tard
@@ -649,7 +698,7 @@ def save_image(card_id):
     if not row or row["status"] != "done":
         return None
     data = fetch_image(image_prompt(row))
-    name = f"{DECKS[deck_of(row['deck'])]['prefix']}_{card_id}_image.{image_ext(data)}"
+    name = f"{DECKS[deck_of(row['deck'])]['prefix']}_{card_key(row)}_image.{image_ext(data)}"
     put_media(name, data)
     with db() as conn:
         if row["image"] and row["image"] != name:
@@ -753,9 +802,20 @@ def parse_tally(payload):
 # ---------- Export Anki ----------
 
 def done_cards(deck, new_only=False):
+    """Les cartes terminées. Une carte avec un champ vide n'est jamais exportée : elle passe en erreur."""
     sql = "SELECT * FROM cards WHERE status='done' AND deck=?" + (" AND exported = 0" if new_only else "")
     with db() as conn:
-        return conn.execute(sql + " ORDER BY id", (deck,)).fetchall()
+        rows = conn.execute(sql + " ORDER BY id", (deck,)).fetchall()
+        complete = []
+        for r in rows:
+            missing = missing_fields(r)
+            if missing:
+                conn.execute("UPDATE cards SET status='error', error=?, sentence_fr=NULL,"
+                             " audio_word=NULL, audio_sentence=NULL WHERE id=?",
+                             ("Carte incomplète, champ vide : " + ", ".join(missing), r["id"]))
+            else:
+                complete.append(r)
+        return complete
 
 
 def mark_exported(ids):
@@ -842,7 +902,7 @@ def export_apkg(deck, new_only=True):
         front, back = front_back(r)
         # guid stable : réimporter le paquet met à jour les cartes au lieu de les dupliquer
         anki_deck.add_note(genanki.Note(model=model, fields=[front, back], tags=[d["tag"]],
-                                        guid=genanki.guid_for(d["prefix"], r["id"])))
+                                        guid=genanki.guid_for(d["prefix"], card_key(r))))
         for name in media_names(r):
             data = get_media(name)
             if data:
